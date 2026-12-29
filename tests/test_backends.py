@@ -117,6 +117,19 @@ async def test_write_coils_roundtrip(unit: tuple[str, ModbusUnit, Any]) -> None:
     assert await u.read_coils(72, 3) == [True, False, True]
 
 
+# -- file records (FC14/FC15) --------------------------------------------------
+
+
+@pytest.mark.parametrize("values", [[7], [7, 8], [7, 8, 9]])
+async def test_file_record_roundtrip(
+    unit: tuple[str, ModbusUnit, Any], values: list[int]
+) -> None:
+    _, u, _ = unit
+    await u.write_file_record(4, 1, values)
+    assert await u.read_file_record(4, 1, len(values)) == values
+    assert await u.read_file_record(4, 1, 1) == values[:1]
+
+
 # -- device identification (FC43/14) ------------------------------------------
 
 
