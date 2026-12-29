@@ -5,8 +5,14 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
+import pymodbus
 import pytest
-from tmodbus.pdu import CommEventCounterResponse, GetCommEventCounterPDU
+from packaging.version import Version
+from tmodbus.pdu import (
+    CommEventCounterResponse,
+    DiagnosticsBusMessageCountPDU,
+    GetCommEventCounterPDU,
+)
 from tmodbus.server import ModbusRequestRouter
 
 from modbus_connection import (
@@ -28,8 +34,10 @@ from .conftest import (
     COMM_EVENT_LOG,
     DEVICE_ID,
     DISCRETE,
+    EXCEPTION_STATUS,
     HOLDING,
     INPUT,
+    SERVER_ID,
     UNIT_ID,
     drop_link,
 )
@@ -117,6 +125,23 @@ async def test_read_device_identification(unit: tuple[str, ModbusUnit, Any]) -> 
     assert await u.read_device_identification() == DEVICE_ID
 
 
+# -- exception status and server identification (FC07/FC11) ------------------
+
+
+async def test_read_exception_status(unit: tuple[str, ModbusUnit, Any]) -> None:
+    _, u, _ = unit
+    assert await u.read_exception_status() == EXCEPTION_STATUS
+
+
+async def test_report_server_id(unit: tuple[str, ModbusUnit, Any]) -> None:
+    backend, u, _ = unit
+    expected = SERVER_ID
+    if backend == "pymodbus" and Version(pymodbus.__version__) < Version("3.16"):
+        # Older pymodbus decoders include the run indicator in the identifier.
+        expected += b"\xff"
+    assert await u.report_server_id() == expected
+
+
 # -- diagnostics and comm-event counters (FC08/FC0B/FC0C) ---------------------
 
 
@@ -130,6 +155,23 @@ async def test_diagnostics_loops_back_query_data(
 async def test_diagnostics_reads_a_counter(unit: tuple[str, ModbusUnit, Any]) -> None:
     _, u, _ = unit
     assert await u.diagnostics(0x000B) == BUS_MESSAGE_COUNT
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_diagnostics_targets_requested_unit(backend: str, free_port: int) -> None:
+    router = ModbusRequestRouter()
+
+    @router.register(DiagnosticsBusMessageCountPDU)
+    async def counter(uid: int, request: DiagnosticsBusMessageCountPDU) -> int:
+        return uid
+
+    host = "127.0.0.1"
+    async with serve_router(router, host, free_port):
+        conn = await _connect(backend, host, free_port)
+        try:
+            assert await conn.for_unit(7).diagnostics(0x000B) == 7
+        finally:
+            await conn.close()
 
 
 async def test_get_comm_event_counter(unit: tuple[str, ModbusUnit, Any]) -> None:

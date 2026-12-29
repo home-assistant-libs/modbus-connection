@@ -28,9 +28,12 @@ from tmodbus.pdu import (
     ReadDeviceIdentificationPDU,
     ReadDeviceIdentificationResponse,
     ReadDiscreteInputsPDU,
+    ReadExceptionStatusPDU,
     ReadFifoQueuePDU,
     ReadHoldingRegistersPDU,
     ReadInputRegistersPDU,
+    ReportServerIdPDU,
+    ServerIdResponse,
     WriteMultipleCoilsPDU,
     WriteMultipleRegistersPDU,
     WriteSingleCoilPDU,
@@ -73,6 +76,8 @@ class Datastore:
     size: int = _SPACE_SIZE
     bus_message_count: int = 0
     comm_event_log: bytes = b""
+    exception_status: int = 0
+    server_id: bytes = b""
 
     def check_range(self, function_code: int, address: int, count: int) -> None:
         if address < 0 or address + count > self.size:
@@ -114,6 +119,18 @@ def build_router(store: Datastore) -> ModbusRequestRouter:
     @router.register(ReadDiscreteInputsPDU)
     async def read_discrete(uid: int, request: ReadDiscreteInputsPDU) -> list[bool]:
         return store.read(store.discrete_inputs, request, False)
+
+    @router.register(ReadExceptionStatusPDU)
+    async def read_exception_status(uid: int, request: ReadExceptionStatusPDU) -> int:
+        return store.exception_status
+
+    @router.register(ReportServerIdPDU)
+    async def report_server_id(
+        uid: int, request: ReportServerIdPDU
+    ) -> ServerIdResponse:
+        return ServerIdResponse(
+            server_id=store.server_id, run_indicator_status=True, additional_data=b""
+        )
 
     @router.register(ReadFifoQueuePDU)
     async def read_fifo(uid: int, request: ReadFifoQueuePDU) -> list[int]:
