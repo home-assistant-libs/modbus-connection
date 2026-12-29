@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import ssl
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Concatenate, cast
 
 from pymodbus import FramerType, pdu
@@ -35,12 +35,14 @@ from ..exceptions import (
     ModbusConnectionError,
     ModbusError,
     ModbusExceptionError,
+    ModbusProtocolError,
     ModbusTimeoutError,
     _describe,
 )
 
 # Only type checking needs the 3.17 response classes used in casts.
 if TYPE_CHECKING:
+    from pymodbus.pdu.data_message import PDUmaskWriteRegister
     from pymodbus.pdu.diag_message import PDUreadDeviceInformation
     from pymodbus.pdu.other_message import (
         PDUgetCommEventCounter,
@@ -115,13 +117,28 @@ def _map_errors[**P, R](
     return wrapper
 
 
-def _check(response: ModbusPdu) -> ModbusPdu:
-    """Raise a neutral exception for an error response."""
+def _check(response: ModbusPdu, function_code: int) -> ModbusPdu:
+    """Raise a neutral exception for an error or a reply to another function."""
     if response.isError():
         if isinstance(response, PDUexception):
             raise ModbusExceptionError.from_code(response.exception_code)
         raise ModbusError(f"Modbus request failed: {response}")
+    # pymodbus before 3.16 returns a reply with any function code.
+    _expect("function code", function_code, response.function_code)
     return response
+
+
+def _expect(field: str, expected: object, received: object) -> None:
+    """Raise when a reply field does not match the request."""
+    if received != expected:
+        raise ModbusProtocolError(
+            f"Invalid {field} in reply: expected {expected}, received {received}"
+        )
+
+
+def _expect_bits(count: int, bits: Sequence[bool]) -> None:
+    """Raise when a reply does not carry the bytes that ``count`` bits need."""
+    _expect("byte count", (count + 7) // 8, len(bits) // 8)
 
 
 def _safe_close(client: ModbusBaseClient) -> None:
@@ -285,8 +302,10 @@ class PymodbusUnit:
         response = _check(
             await self._client.read_holding_registers(
                 address, count=count, device_id=self._unit_id
-            )
+            ),
+            0x03,
         )
+        _expect("register count", count, len(response.registers))
         return list(response.registers)
 
     @_map_errors
@@ -294,29 +313,43 @@ class PymodbusUnit:
         response = _check(
             await self._client.read_input_registers(
                 address, count=count, device_id=self._unit_id
-            )
+            ),
+            0x04,
         )
+        _expect("register count", count, len(response.registers))
         return list(response.registers)
 
     @_map_errors
     async def write_register(self, address: int, value: int) -> None:
-        _check(
-            await self._client.write_register(address, value, device_id=self._unit_id)
+        response = _check(
+            await self._client.write_register(address, value, device_id=self._unit_id),
+            0x06,
         )
+        _expect("address", address, response.address)
+        _expect("value", [value], list(response.registers))
 
     @_map_errors
     async def write_registers(self, address: int, values: list[int]) -> None:
-        _check(
-            await self._client.write_registers(address, values, device_id=self._unit_id)
+        response = _check(
+            await self._client.write_registers(
+                address, values, device_id=self._unit_id
+            ),
+            0x10,
         )
+        _expect("address", address, response.address)
+        _expect("register count", len(values), response.count)
 
     # -- raw coil / discrete-input I/O ----------------------------------------
 
     @_map_errors
     async def read_coils(self, address: int, count: int) -> list[bool]:
         response = _check(
-            await self._client.read_coils(address, count=count, device_id=self._unit_id)
+            await self._client.read_coils(
+                address, count=count, device_id=self._unit_id
+            ),
+            0x01,
         )
+        _expect_bits(count, response.bits)
         return list(response.bits[:count])
 
     @_map_errors
@@ -324,17 +357,31 @@ class PymodbusUnit:
         response = _check(
             await self._client.read_discrete_inputs(
                 address, count=count, device_id=self._unit_id
-            )
+            ),
+            0x02,
         )
+        _expect_bits(count, response.bits)
         return list(response.bits[:count])
 
     @_map_errors
     async def write_coil(self, address: int, value: bool) -> None:
-        _check(await self._client.write_coil(address, value, device_id=self._unit_id))
+        response = _check(
+            await self._client.write_coil(address, value, device_id=self._unit_id), 0x05
+        )
+        _expect("address", address, response.address)
+        _expect("value", [bool(value)], list(response.bits))
 
     @_map_errors
     async def write_coils(self, address: int, values: list[bool]) -> None:
-        _check(await self._client.write_coils(address, values, device_id=self._unit_id))
+        # pymodbus before 3.15 pads the list it gets, so give it a copy.
+        response = _check(
+            await self._client.write_coils(
+                address, list(values), device_id=self._unit_id
+            ),
+            0x0F,
+        )
+        _expect("address", address, response.address)
+        _expect("coil count", len(values), response.count)
 
     # -- full function-code surface -------------------------------------------
 
@@ -342,7 +389,9 @@ class PymodbusUnit:
     async def read_exception_status(self) -> int:  # 0x07
         response = cast(
             "PDUreadExceptionStatus",
-            _check(await self._client.read_exception_status(device_id=self._unit_id)),
+            _check(
+                await self._client.read_exception_status(device_id=self._unit_id), 0x07
+            ),
         )
         return int(response.status)
 
@@ -350,7 +399,7 @@ class PymodbusUnit:
     async def report_server_id(self) -> bytes:  # 0x11
         response = cast(
             "PDUreportDeviceId",
-            _check(await self._client.report_device_id(device_id=self._unit_id)),
+            _check(await self._client.report_device_id(device_id=self._unit_id), 0x11),
         )
         return bytes(response.identifier)
 
@@ -358,14 +407,21 @@ class PymodbusUnit:
     async def mask_write_register(
         self, address: int, and_mask: int, or_mask: int
     ) -> None:  # 0x16
-        _check(
-            await self._client.mask_write_register(
-                address=address,
-                and_mask=and_mask,
-                or_mask=or_mask,
-                device_id=self._unit_id,
-            )
+        response = cast(
+            "PDUmaskWriteRegister",
+            _check(
+                await self._client.mask_write_register(
+                    address=address,
+                    and_mask=and_mask,
+                    or_mask=or_mask,
+                    device_id=self._unit_id,
+                ),
+                0x16,
+            ),
         )
+        _expect("address", address, response.address)
+        _expect("AND mask", and_mask, response.and_mask)
+        _expect("OR mask", or_mask, response.or_mask)
 
     @_map_errors
     async def read_write_registers(
@@ -382,8 +438,10 @@ class PymodbusUnit:
                 write_address=write_address,
                 values=write_values,
                 device_id=self._unit_id,
-            )
+            ),
+            0x17,
         )
+        _expect("register count", read_count, len(response.registers))
         return list(response.registers)
 
     @_map_errors
@@ -393,7 +451,8 @@ class PymodbusUnit:
             _check(
                 await self._client.read_fifo_queue(
                     address=address, device_id=self._unit_id
-                )
+                ),
+                0x18,
             ),
         )
         return response.values
@@ -402,7 +461,10 @@ class PymodbusUnit:
     async def read_device_identification(self) -> dict[int, bytes]:  # 0x2B / 0x0E
         response = cast(
             "PDUreadDeviceInformation",
-            _check(await self._client.read_device_information(device_id=self._unit_id)),
+            _check(
+                await self._client.read_device_information(device_id=self._unit_id),
+                0x2B,
+            ),
         )
         return {key: bytes(value) for key, value in response.information.items()}
 
@@ -418,9 +480,11 @@ class PymodbusUnit:
             _check(
                 await self._client.read_file_record(
                     records=[request_record], device_id=self._unit_id
-                )
+                ),
+                0x14,
             ),
         )
+        _expect("record count", 1, len(response.records))
         data = response.records[0].record_data
         return [int.from_bytes(data[i : i + 2], "big") for i in range(0, len(data), 2)]
 
@@ -438,7 +502,8 @@ class PymodbusUnit:
         _check(
             await self._client.write_file_record(
                 records=[request_record], device_id=self._unit_id
-            )
+            ),
+            0x15,
         )
 
     @_map_errors
@@ -446,8 +511,9 @@ class PymodbusUnit:
         request = _diagnostic_request(dev_id=self._unit_id, message=data)
         request.sub_function_code = sub_function
         response = cast(
-            PDUdiagnostic, _check(await self._client.execute(False, request))
+            PDUdiagnostic, _check(await self._client.execute(False, request), 0x08)
         )
+        _expect("sub-function", sub_function, response.sub_function_code)
         message = response.message
         if isinstance(message, (bytes, bytearray)):
             return int.from_bytes(message, "big")
@@ -460,7 +526,8 @@ class PymodbusUnit:
         response = cast(
             "PDUgetCommEventCounter",
             _check(
-                await self._client.diag_get_comm_event_counter(device_id=self._unit_id)
+                await self._client.diag_get_comm_event_counter(device_id=self._unit_id),
+                0x0B,
             ),
         )
         # pymodbus already decodes the status word to "ready".
@@ -470,7 +537,10 @@ class PymodbusUnit:
     async def get_comm_event_log(self) -> bytes:  # 0x0C
         response = cast(
             "PDUgetCommEventLog",
-            _check(await self._client.diag_get_comm_event_log(device_id=self._unit_id)),
+            _check(
+                await self._client.diag_get_comm_event_log(device_id=self._unit_id),
+                0x0C,
+            ),
         )
         return b"".join(int(event).to_bytes(1, "big") for event in response.events)
 
