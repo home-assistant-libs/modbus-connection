@@ -410,8 +410,9 @@ class PymodbusUnit:
     async def read_file_record(
         self, file: int, record: int, length: int
     ) -> list[int]:  # 0x14
+        # FileRecord takes its length in bytes.
         request_record = FileRecord(
-            file_number=file, record_number=record, record_length=length
+            file_number=file, record_number=record, record_length=length * 2
         )
         response = cast(
             "PDUreadFileRecord",
@@ -430,10 +431,7 @@ class PymodbusUnit:
     ) -> None:  # 0x15
         payload = b"".join(value.to_bytes(2, "big") for value in values)
         request_record = FileRecord(
-            file_number=file,
-            record_number=record,
-            record_length=len(values),
-            record_data=payload,
+            file_number=file, record_number=record, record_data=payload
         )
         _check(
             await self._client.write_file_record(

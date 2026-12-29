@@ -22,6 +22,7 @@ from tmodbus.pdu import (
     CommEventLogResponse,
     DiagnosticsBusMessageCountPDU,
     DiagnosticsQueryDataPDU,
+    FileRecord,
     GetCommEventCounterPDU,
     GetCommEventLogPDU,
     ReadCoilsPDU,
@@ -30,10 +31,12 @@ from tmodbus.pdu import (
     ReadDiscreteInputsPDU,
     ReadExceptionStatusPDU,
     ReadFifoQueuePDU,
+    ReadFileRecordPDU,
     ReadHoldingRegistersPDU,
     ReadInputRegistersPDU,
     ReportServerIdPDU,
     ServerIdResponse,
+    WriteFileRecordPDU,
     WriteMultipleCoilsPDU,
     WriteMultipleRegistersPDU,
     WriteSingleCoilPDU,
@@ -78,6 +81,8 @@ class Datastore:
     comm_event_log: bytes = b""
     exception_status: int = 0
     server_id: bytes = b""
+    # Record data by (file number, record number).
+    files: dict[tuple[int, int], bytes] = field(default_factory=dict)
 
     def check_range(self, function_code: int, address: int, count: int) -> None:
         if address < 0 or address + count > self.size:
@@ -135,6 +140,21 @@ def build_router(store: Datastore) -> ModbusRequestRouter:
     @router.register(ReadFifoQueuePDU)
     async def read_fifo(uid: int, request: ReadFifoQueuePDU) -> list[int]:
         return [store.holding.get(request.address + i, 0) for i in range(3)]
+
+    @router.register(ReadFileRecordPDU)
+    async def read_file_record(uid: int, request: ReadFileRecordPDU) -> list[bytes]:
+        return [
+            store.files[item.file_number, item.record_number][: item.record_length * 2]
+            for item in request.requests
+        ]
+
+    @router.register(WriteFileRecordPDU)
+    async def write_file_record(
+        uid: int, request: WriteFileRecordPDU
+    ) -> list[FileRecord]:
+        for item in request.file_records:
+            store.files[item.file_number, item.record_number] = item.data
+        return list(request.file_records)
 
     @router.register(WriteSingleRegisterPDU)
     async def write_register(uid: int, request: WriteSingleRegisterPDU) -> int:
