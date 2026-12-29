@@ -5,9 +5,9 @@ from __future__ import annotations
 import functools
 import ssl
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from typing import Any, Concatenate, cast
+from typing import TYPE_CHECKING, Any, Concatenate, cast
 
-from pymodbus import FramerType
+from pymodbus import FramerType, pdu
 from pymodbus.client import (
     AsyncModbusSerialClient,
     AsyncModbusTcpClient,
@@ -21,15 +21,7 @@ from pymodbus.exceptions import (
     ModbusIOException,
     ParameterException,
 )
-from pymodbus.pdu import ExceptionResponse, ModbusPDU
-from pymodbus.pdu.diag_message import DiagnosticBase
-from pymodbus.pdu.file_message import (
-    FileRecord,
-    ReadFifoQueueResponse,
-    ReadFileRecordResponse,
-)
-from pymodbus.pdu.mei_message import ReadDeviceInformationResponse
-from pymodbus.pdu.other_message import GetCommEventLogResponse, ReportDeviceIdResponse
+from pymodbus.pdu import FileRecord
 
 from .._client import (
     BaseModbusConnection,
@@ -46,6 +38,32 @@ from ..exceptions import (
     ModbusTimeoutError,
     _describe,
 )
+
+# Only type checking needs the 3.17 response classes used in casts.
+if TYPE_CHECKING:
+    from pymodbus.pdu.diag_message import PDUreadDeviceInformation
+    from pymodbus.pdu.other_message import (
+        PDUgetCommEventCounter,
+        PDUgetCommEventLog,
+        PDUreadExceptionStatus,
+        PDUreadFifoQueue,
+        PDUreadFileRecord,
+        PDUreportDeviceId,
+    )
+
+# Since 3.17 each PDU represents both a request and a response.
+if TYPE_CHECKING or hasattr(pdu, "ModbusPdu"):
+    from pymodbus.pdu import ModbusPdu, PDUexception
+    from pymodbus.pdu.diag_message import PDUdiagnostic
+
+    _diagnostic_request = functools.partial(PDUdiagnostic, is_request=True)
+else:
+    from pymodbus.pdu import ExceptionResponse as PDUexception
+    from pymodbus.pdu import ModbusPDU as ModbusPdu
+    from pymodbus.pdu.diag_message import DiagnosticBase as PDUdiagnostic
+
+    _diagnostic_request = PDUdiagnostic
+
 
 __all__ = [
     "ModbusConnection",
@@ -97,10 +115,10 @@ def _map_errors[**P, R](
     return wrapper
 
 
-def _check(response: ModbusPDU) -> ModbusPDU:
+def _check(response: ModbusPdu) -> ModbusPdu:
     """Raise a neutral exception for an error response."""
     if response.isError():
-        if isinstance(response, ExceptionResponse):
+        if isinstance(response, PDUexception):
             raise ModbusExceptionError.from_code(response.exception_code)
         raise ModbusError(f"Modbus request failed: {response}")
     return response
@@ -130,18 +148,6 @@ def _connect_error(
     if isinstance(err, TimeoutError):
         return ModbusTimeoutError(message)
     return ModbusConnectionError(message)
-
-
-class _GenericDiagnostic(DiagnosticBase):
-    """Represent a diagnostics request with a custom sub-function."""
-
-    sub_function_code = 0
-
-
-def _build_diagnostic(sub_function: int, data: int) -> DiagnosticBase:
-    request = _GenericDiagnostic(message=data)
-    request.sub_function_code = sub_function
-    return request
 
 
 class ModbusConnection(BaseModbusConnection):
@@ -214,7 +220,6 @@ class ModbusConnection(BaseModbusConnection):
                 name="modbus_connection",
                 reconnect_delay=0,
                 retries=0,
-                framer=FramerType.TLS,
                 trace_connect=self._on_trace_connect,
             )
         return AsyncModbusSerialClient(
@@ -335,17 +340,16 @@ class PymodbusUnit:
 
     @_map_errors
     async def read_exception_status(self) -> int:  # 0x07
-        response = _check(
-            await self._client.read_exception_status(device_id=self._unit_id)
+        response = cast(
+            "PDUreadExceptionStatus",
+            _check(await self._client.read_exception_status(device_id=self._unit_id)),
         )
         return int(response.status)
 
     @_map_errors
     async def report_server_id(self) -> bytes:  # 0x11
-        # pymodbus types every response as the base ModbusPDU; the cast names
-        # the concrete subclass that carries the function-code-specific attribute.
         response = cast(
-            ReportDeviceIdResponse,
+            "PDUreportDeviceId",
             _check(await self._client.report_device_id(device_id=self._unit_id)),
         )
         return bytes(response.identifier)
@@ -385,7 +389,7 @@ class PymodbusUnit:
     @_map_errors
     async def read_fifo_queue(self, address: int) -> list[int]:  # 0x18
         response = cast(
-            ReadFifoQueueResponse,
+            "PDUreadFifoQueue",
             _check(
                 await self._client.read_fifo_queue(
                     address=address, device_id=self._unit_id
@@ -397,7 +401,7 @@ class PymodbusUnit:
     @_map_errors
     async def read_device_identification(self) -> dict[int, bytes]:  # 0x2B / 0x0E
         response = cast(
-            ReadDeviceInformationResponse,
+            "PDUreadDeviceInformation",
             _check(await self._client.read_device_information(device_id=self._unit_id)),
         )
         return {key: bytes(value) for key, value in response.information.items()}
@@ -410,7 +414,7 @@ class PymodbusUnit:
             file_number=file, record_number=record, record_length=length
         )
         response = cast(
-            ReadFileRecordResponse,
+            "PDUreadFileRecord",
             _check(
                 await self._client.read_file_record(
                     records=[request_record], device_id=self._unit_id
@@ -439,10 +443,12 @@ class PymodbusUnit:
 
     @_map_errors
     async def diagnostics(self, sub_function: int, data: int = 0) -> int:  # 0x08
-        request = _build_diagnostic(sub_function, data)
-        request.dev_id = self._unit_id
-        response = _check(await self._client.execute(False, request))
-        message = response.message  # type: ignore[attr-defined]  # concrete response attr
+        request = _diagnostic_request(dev_id=self._unit_id, message=data)
+        request.sub_function_code = sub_function
+        response = cast(
+            PDUdiagnostic, _check(await self._client.execute(False, request))
+        )
+        message = response.message
         if isinstance(message, (bytes, bytearray)):
             return int.from_bytes(message, "big")
         if isinstance(message, (list, tuple)):
@@ -451,8 +457,11 @@ class PymodbusUnit:
 
     @_map_errors
     async def get_comm_event_counter(self) -> tuple[bool, int]:  # 0x0B
-        response = _check(
-            await self._client.diag_get_comm_event_counter(device_id=self._unit_id)
+        response = cast(
+            "PDUgetCommEventCounter",
+            _check(
+                await self._client.diag_get_comm_event_counter(device_id=self._unit_id)
+            ),
         )
         # pymodbus already decodes the status word to "ready".
         return bool(response.status), int(response.count)
@@ -460,7 +469,7 @@ class PymodbusUnit:
     @_map_errors
     async def get_comm_event_log(self) -> bytes:  # 0x0C
         response = cast(
-            GetCommEventLogResponse,
+            "PDUgetCommEventLog",
             _check(await self._client.diag_get_comm_event_log(device_id=self._unit_id)),
         )
         return b"".join(int(event).to_bytes(1, "big") for event in response.events)

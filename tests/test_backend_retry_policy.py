@@ -13,7 +13,6 @@ from types import ModuleType
 
 import pytest
 from pymodbus.exceptions import ModbusIOException
-from pymodbus.pdu import ModbusPDU
 from tenacity import AsyncRetrying, retry_never, stop_after_delay, wait_fixed
 from tmodbus.exceptions import IllegalDataAddressError, ServerDeviceBusyError
 from tmodbus.pdu import ReadHoldingRegistersPDU
@@ -37,14 +36,14 @@ async def test_pymodbus_transport_sends_timed_out_request_once() -> None:
     transaction.transport = object()  # type: ignore[assignment]
     sends = 0
 
-    def count_send(request: ModbusPDU) -> None:
+    def count_send(request: object) -> None:
         nonlocal sends
         sends += 1
 
     transaction.pdu_send = count_send  # type: ignore[method-assign]
     try:
         with pytest.raises(ModbusIOException):
-            await transaction.execute(False, ModbusPDU())
+            await client.read_holding_registers(0, count=1, device_id=UNIT_ID)
     finally:
         transaction.transport = None
 
